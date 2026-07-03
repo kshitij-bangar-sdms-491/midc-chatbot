@@ -1,36 +1,76 @@
 import os
+import sys
 import time
 import re
 import base64
 import io
+import json
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 import fitz
-from dotenv import load_dotenv
 from openai import OpenAI
 from datetime import datetime
 from pymongo import MongoClient
 import traceback
+import boto3
+import uuid
 
-# Try to import gTTS
-try:
-    from gtts import gTTS
-    VOICE_AVAILABLE = True
-    print("✅ Voice TTS available")
-except ImportError:
-    VOICE_AVAILABLE = False
-    print("⚠️ Voice TTS not available - run: pip install gTTS")
+# Load .env manually
+env_file = os.path.join(os.path.dirname(__file__), '.env')
+if os.path.exists(env_file):
+    with open(env_file, 'r') as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith('#'):
+                key, value = line.split('=', 1)
+                os.environ[key.strip()] = value.strip()
+    print("✅ .env file loaded successfully")
+else:
+    print("⚠️ .env file not found")
 
-load_dotenv()
+# Get environment variables
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
+MONGODB_URI = os.environ.get("MONGODB_URI")
+AWS_ACCESS_KEY = os.environ.get("AWS_ACCESS_KEY_ID")
+AWS_SECRET_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY")
+AWS_REGION = os.environ.get("AWS_REGION", "eu-north-1")
+AWS_BUCKET = os.environ.get("AWS_S3_BUCKET")
+
+print(f"🔍 Configuration:")
+print(f"  GITHUB_TOKEN: {'SET' if GITHUB_TOKEN else 'NOT SET'}")
+print(f"  MONGODB_URI: {'SET' if MONGODB_URI else 'NOT SET'}")
+print(f"  AWS_ACCESS_KEY: {'SET' if AWS_ACCESS_KEY else 'NOT SET'}")
+print(f"  AWS_SECRET_KEY: {'SET' if AWS_SECRET_KEY else 'NOT SET'}")
+print(f"  AWS_REGION: {AWS_REGION}")
+print(f"  AWS_BUCKET: {AWS_BUCKET}")
+
+# Check GitHub Token
+if not GITHUB_TOKEN:
+    print("❌ GITHUB_TOKEN not found")
+    sys.exit(1)
+
 app = Flask(__name__, static_folder='frontend/build', static_url_path='/')
 CORS(app)
 
-# --- GitHub Models ---
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
-if not GITHUB_TOKEN:
-    print("❌ GITHUB_TOKEN not found")
-    exit(1)
+# --- AWS S3 Configuration ---
+USE_S3 = False
+s3_client = None
 
+if AWS_ACCESS_KEY and AWS_SECRET_KEY and AWS_BUCKET:
+    try:
+        s3_client = boto3.client(
+            's3',
+            aws_access_key_id=AWS_ACCESS_KEY,
+            aws_secret_access_key=AWS_SECRET_KEY,
+            region_name=AWS_REGION
+        )
+        s3_client.head_bucket(Bucket=AWS_BUCKET)
+        USE_S3 = True
+        print(f"✅ AWS S3 Connected: {AWS_BUCKET}")
+    except Exception as e:
+        print(f"⚠️ AWS S3 error: {e}")
+
+# --- GitHub Models ---
 client = OpenAI(
     base_url="https://models.inference.ai.azure.com",
     api_key=GITHUB_TOKEN,
@@ -39,7 +79,6 @@ client = OpenAI(
 )
 
 # --- MongoDB ---
-MONGODB_URI = os.environ.get("MONGODB_URI")
 USE_MONGODB = False
 documents_collection = None
 feedback_collection = None
@@ -84,30 +123,23 @@ def process_pdf(file_bytes):
     except Exception as e:
         return f"Error reading PDF: {str(e)}"
 
-def text_to_speech(text, language='en'):
-    """Convert text to speech using gTTS."""
-    if not VOICE_AVAILABLE:
+def upload_to_s3(file_bytes, filename):
+    if not USE_S3 or s3_client is None:
         return None
-    
     try:
-        lang_map = {
-            'en': 'en',
-            'hi': 'hi',
-            'mr': 'mr'
-        }
-        tts_lang = lang_map.get(language, 'en')
-        
-        text_to_speak = text[:500] if len(text) > 500 else text
-        
-        tts = gTTS(text=text_to_speak, lang=tts_lang, slow=False)
-        audio_buffer = io.BytesIO()
-        tts.write_to_fp(audio_buffer)
-        audio_buffer.seek(0)
-        
-        audio_base64 = base64.b64encode(audio_buffer.read()).decode('utf-8')
-        return audio_base64
+        unique_id = uuid.uuid4().hex[:8]
+        date_path = datetime.now().strftime('%Y/%m/%d')
+        s3_key = f"midc-documents/{date_path}/{unique_id}_{filename}"
+        s3_client.upload_fileobj(
+            io.BytesIO(file_bytes),
+            AWS_BUCKET,
+            s3_key,
+            ExtraArgs={'ContentType': 'application/pdf'}
+        )
+        url = f"https://{AWS_BUCKET}.s3.{AWS_REGION}.amazonaws.com/{s3_key}"
+        return url
     except Exception as e:
-        print(f"⚠️ TTS error: {e}")
+        print(f"❌ S3 upload error: {e}")
         return None
 
 def get_chat_response(messages):
@@ -128,6 +160,32 @@ def detect_language(text):
         return 'hi'
     return 'en'
 
+# Voice
+try:
+    from gtts import gTTS
+    VOICE_AVAILABLE = True
+    print("✅ Voice TTS available")
+except ImportError:
+    VOICE_AVAILABLE = False
+    print("⚠️ Voice TTS not available")
+
+def text_to_speech(text, language='en'):
+    if not VOICE_AVAILABLE:
+        return None
+    try:
+        lang_map = {'en': 'en', 'hi': 'hi', 'mr': 'mr'}
+        tts_lang = lang_map.get(language, 'en')
+        text_to_speak = text[:500] if len(text) > 500 else text
+        tts = gTTS(text=text_to_speak, lang=tts_lang, slow=False)
+        audio_buffer = io.BytesIO()
+        tts.write_to_fp(audio_buffer)
+        audio_buffer.seek(0)
+        audio_base64 = base64.b64encode(audio_buffer.read()).decode('utf-8')
+        return audio_base64
+    except Exception as e:
+        print(f"⚠️ TTS error: {e}")
+        return None
+
 # --- Routes ---
 @app.route('/', defaults={'path': ''})
 @app.route('/<path:path>')
@@ -147,30 +205,29 @@ def chat():
             return jsonify({"error": "Message required"}), 400
 
         print(f"📩 Received: {user_message[:100]}...")
-        print(f"🌐 Language: {language}")
 
-        # Get document context
+        # Get document content
         all_docs = {}
         if USE_MONGODB and documents_collection is not None:
             try:
-                docs = list(documents_collection.find(
-                    {}, 
-                    {"filename": 1, "content": 1, "uploaded_at": 1}
-                ).sort("uploaded_at", -1).limit(1))
+                docs = list(documents_collection.find({}).sort("uploaded_at", -1).limit(1))
                 for doc in docs:
-                    all_docs[doc["filename"]] = doc["content"]
-                    print(f"📚 Using document: {doc['filename']}")
+                    filename = doc.get("filename", "unknown")
+                    content = doc.get("content", "")
+                    if content and len(content) > 10:
+                        all_docs[filename] = content
+                        print(f"📚 Using document: {filename} ({len(content)} chars)")
+                    else:
+                        print(f"⚠️ No content found for {filename}")
             except Exception as e:
                 print(f"⚠️ MongoDB read error: {e}")
                 if uploaded_documents:
                     latest = list(uploaded_documents.items())[-1]
                     all_docs = {latest[0]: latest[1]}
-                    print(f"📚 Using in-memory: {latest[0]}")
         else:
             if uploaded_documents:
                 latest = list(uploaded_documents.items())[-1]
                 all_docs = {latest[0]: latest[1]}
-                print(f"📚 Using in-memory: {latest[0]}")
 
         context = None
         if all_docs:
@@ -178,34 +235,28 @@ def chat():
             for filename, content in all_docs.items():
                 doc_texts.append(f"Document: {filename}\n{content[:4000]}")
             context = "\n\n".join(doc_texts)
+            print(f"📚 Context length: {len(context)}")
 
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        
         if context:
             messages.append({
                 "role": "system",
-                "content": f"IMPORTANT: Use the following document content to answer the user's question.\n\n{context}\n\nAnswer based ONLY on this document. If the answer is not in the document, say so clearly."
+                "content": f"IMPORTANT: Use this document content:\n\n{context}\n\nAnswer based on the document."
             })
-        
         messages.append({"role": "user", "content": user_message})
 
         reply = get_chat_response(messages)
+        print(f"✅ Response: {reply[:100]}...")
 
-        # Generate audio
         audio_base64 = None
         if VOICE_AVAILABLE:
             try:
                 voice_lang = language if language in ['en', 'hi', 'mr'] else 'en'
                 audio_base64 = text_to_speech(reply, voice_lang)
-                if audio_base64:
-                    print(f"🎤 Audio generated")
             except Exception as e:
                 print(f"⚠️ Audio error: {e}")
 
-        return jsonify({
-            "response": reply,
-            "audio": audio_base64
-        })
+        return jsonify({"response": reply, "audio": audio_base64})
     except Exception as e:
         print(f"❌ Chat error: {e}")
         traceback.print_exc()
@@ -235,15 +286,26 @@ def upload_pdf():
         if "Error" in pdf_text or not pdf_text or len(pdf_text.strip()) < 10:
             return jsonify({"error": f"Could not read PDF: {pdf_text}"}), 400
         
+        # Upload to S3
+        s3_url = None
+        if USE_S3:
+            s3_url = upload_to_s3(file_bytes, filename)
+            if s3_url:
+                print(f"✅ Uploaded to S3: {s3_url}")
+        
+        # Store in MongoDB
         if USE_MONGODB and documents_collection is not None:
             try:
                 documents_collection.delete_many({})
-                documents_collection.insert_one({
+                doc_data = {
                     "filename": filename,
                     "content": pdf_text,
+                    "s3_url": s3_url,
+                    "storage_type": "s3" if s3_url else "mongodb",
                     "uploaded_at": datetime.now()
-                })
-                print(f"📄 Stored in MongoDB: {filename}")
+                }
+                documents_collection.insert_one(doc_data)
+                print(f"📄 Stored in MongoDB ({len(pdf_text)} chars)")
             except Exception as e:
                 print(f"⚠️ MongoDB storage error: {e}")
                 uploaded_documents.clear()
@@ -251,12 +313,13 @@ def upload_pdf():
         else:
             uploaded_documents.clear()
             uploaded_documents[filename] = pdf_text
-            print(f"📄 Stored in-memory: {filename}")
         
         return jsonify({
             "status": "success",
             "message": f"✅ '{filename}' uploaded successfully!",
-            "characters": len(pdf_text)
+            "characters": len(pdf_text),
+            "s3_url": s3_url,
+            "storage": "S3" if s3_url else "MongoDB"
         })
     except Exception as e:
         print(f"❌ Upload error: {e}")
@@ -283,10 +346,7 @@ def submit_feedback():
         else:
             print(f"📝 Feedback: {feedback_data}")
         
-        return jsonify({
-            "status": "success",
-            "message": "Thank you for your feedback!"
-        })
+        return jsonify({"status": "success", "message": "Thank you for your feedback!"})
     except Exception as e:
         print(f"❌ Feedback error: {e}")
         return jsonify({"error": str(e)}), 500
@@ -295,7 +355,7 @@ def submit_feedback():
 def list_documents():
     try:
         if USE_MONGODB and documents_collection is not None:
-            docs = list(documents_collection.find({}, {"filename": 1, "uploaded_at": 1}))
+            docs = list(documents_collection.find({}, {"filename": 1, "s3_url": 1, "uploaded_at": 1, "storage_type": 1}))
             return jsonify({"documents": docs, "count": len(docs)})
         else:
             docs = [{"filename": name} for name in uploaded_documents.keys()]
@@ -328,13 +388,22 @@ def test():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+@app.route('/storage_info', methods=['GET'])
+def storage_info():
+    return jsonify({
+        "s3_enabled": USE_S3,
+        "s3_bucket": AWS_BUCKET if USE_S3 else None,
+        "mongodb_enabled": USE_MONGODB,
+        "storage_mode": "S3" if USE_S3 else "MongoDB"
+    })
+
 if __name__ == '__main__':
     print("=" * 50)
-    print("🚀 Starting MIDC Chatbot with Voice")
+    print("🚀 Starting MIDC Chatbot with S3 Storage")
     print(f"🧠 Model: {MODEL}")
+    print(f"💾 MongoDB: {'Enabled' if USE_MONGODB else 'Disabled'}")
+    print(f"☁️  S3 Storage: {'Enabled' if USE_S3 else 'Disabled'}")
     print(f"🎤 Voice: {'Available' if VOICE_AVAILABLE else 'Not available'}")
-    print("📄 PDF Support: Enabled (replaces previous)")
-    print("⭐ Feedback: Enabled")
     print("🌐 http://localhost:5000")
     print("=" * 50)
     app.run(host='0.0.0.0', port=5000, debug=True)

@@ -1,0 +1,14 @@
+[Unit]
+Description=MIDC AI Assistant Chatbot
+After=network.target
+
+[Service]
+Type=simple
+User=$USER
+WorkingDirectory=/home/$USER/midc-chatbot-openrouter/midc-chatbot-final
+ExecStart=/home/$USER/midc-chatbot-openrouter/midc-chatbot-final/start_midc.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
